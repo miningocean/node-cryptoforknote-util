@@ -333,3 +333,60 @@ function stripHexPrefix(value, label) {
   if (typeof value !== 'string') throw new Error(`Invalid ${label}`);
   return value.startsWith('0x') ? value.slice(2) : value;
 }
+
+const ZEC_HASH = /^[0-9a-f]{64}$/i;
+
+module.exports.ZecneroBlockTemplate = function(rpcData) {
+  if (rpcData.algo !== 'rx/zecnero2') throw new Error(`Zecnero template: unsupported algo ${  rpcData.algo}`);
+  const roots = rpcData.defaultroots;
+  const transactions = [rpcData.coinbasetxn].concat(rpcData.transactions);
+  [rpcData.previousblockhash, roots.merkleroot, rpcData.blockcommitmentshash, rpcData.seedhash, rpcData.target]
+    .concat(transactions.map(tx => tx.hash))
+    .forEach(hash => { if (!ZEC_HASH.test(hash)) throw new Error(`Zecnero template: bad hash ${  hash}`); });
+  if (!/^[0-9a-f]{8}$/i.test(rpcData.bits)) throw new Error(`Zecnero template: bad bits ${  rpcData.bits}`);
+  if (!/[^0]/.test(rpcData.target)) throw new Error('Zecnero template: zero target');
+  if (rpcData.mintime > rpcData.maxtime) throw new Error('Zecnero template: mintime is after maxtime');
+
+  const merkleRoot = reverseBuffer(Buffer.from(roots.merkleroot, 'hex'));
+  const txids = transactions.map(tx => reverseBuffer(Buffer.from(tx.hash, 'hex')));
+  if (!fastMerkleRoot(txids, hash256).equals(merkleRoot)) throw new Error('Zecnero template: merkle root mismatch');
+
+  const header = Buffer.alloc(141); // nonce (108-111) and solution size (140) stay zero
+  header.writeUInt32LE(rpcData.version, 0);
+  reverseBuffer(Buffer.from(rpcData.previousblockhash, 'hex')).copy(header, 4);
+  merkleRoot.copy(header, 36);
+  reverseBuffer(Buffer.from(rpcData.blockcommitmentshash, 'hex')).copy(header, 68);
+  header.writeUInt32LE(Math.min(Math.max(rpcData.curtime, rpcData.mintime), rpcData.maxtime), 100);
+  reverseBuffer(Buffer.from(rpcData.bits, 'hex')).copy(header, 104);
+  header.fill(0xCC, 112, 140); // pool extra nonce
+
+  const blob = Buffer.concat([ header, varuint.encode(transactions.length) ].concat(transactions.map(tx => {
+    const data = Buffer.from(tx.data, 'hex');
+    if (!data.length || data.length * 2 !== tx.data.length) throw new Error(`Zecnero template: bad data of tx ${  tx.hash}`);
+    return data;
+  })));
+
+  return {
+    blocktemplate_blob: blob.toString('hex'),
+    reserved_offset:    112,
+    seed_hash:          rpcData.seedhash,
+    difficulty:         Number(module.exports.baseDiff() / parsePositiveBigInt(rpcData.target, 16, 'Zecnero target')),
+    height:             rpcData.height,
+    bits:               rpcData.bits,
+    prev_hash:          rpcData.previousblockhash,
+  };
+};
+
+// RandomX input
+module.exports.convertZecneroBlob = function(blobBuffer) {
+  return blobBuffer.slice(0, 140);
+};
+
+module.exports.constructNewZecneroBlob = function(blockTemplate, nonceBuff) {
+  nonceBuff.copy(blockTemplate, 108, 0, 4);
+  return blockTemplate;
+};
+
+module.exports.zecneroBlockHash = function(blobBuffer) {
+  return module.exports.blockHashBuff(blobBuffer.slice(0, 141));
+};

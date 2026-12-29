@@ -15,7 +15,7 @@
   "scripts": {
     "lint": "eslint .",
     "pretest": "npm run lint && node tests/ensure-build.js",
-    "test": "node --test --test-reporter=spec tests/test.js"
+    "test": "node --test --test-reporter=spec tests/test.js tests/zecnero.js"
   },
   "engines": {
     "node": ">=22.9.0",
