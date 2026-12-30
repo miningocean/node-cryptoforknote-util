@@ -1,53 +1,50 @@
-const bignum  = require('bignum');
-const base58  = require('base58-native');
-const bech32  = require('bech32');
-const bitcoin = require('bitcoinjs-lib');
-const fastMerkleRoot = require('merkle-lib/fastRoot');
-const diff1 = 0x00000000ffff0000000000000000000000000000000000000000000000000000;
+const { BASE_DIFF, difficultyToFloat } = require('./bigint');
+const {
+  ADVANCED_TRANSACTION_FLAG,
+  ADVANCED_TRANSACTION_MARKER,
+  addressToScript
+} = require('./bitcoin_utils');
+
+const diff1 = BASE_DIFF;
+const MAX_RECOVERABLE_TRANSACTION_TAIL_BYTES = 64;
+// daemon tx count; +1 for the coinbase must stay <= the consumer's 5000 total-tx merkle cap
+// (index.js MAX_TEMPLATE_TRANSACTIONS), else a maximally-full template encodes 5001 and the
+// merkle parser (convertRtmBlob / constructNewRtmBlob) rejects it -> lost block at that size.
+const MAX_RTM_TEMPLATE_TRANSACTIONS = 4999;
+const MAX_RTM_TRANSACTION_BYTES = 1024 * 1024;
+const MAX_RTM_TEMPLATE_TRANSACTION_BYTES = 64 * 1024 * 1024;
 
 function reverseBuffer(buff) {
-  let reversed = Buffer.alloc(buff.length);
+  const reversed = Buffer.alloc(buff.length);
   for (let i = buff.length - 1; i >= 0; i--) reversed[buff.length - i - 1] = buff[i];
   return reversed;
 }
 
-function reverseByteOrder(buff) {
-  for (let i = 0; i < 8; i++) buff.writeUInt32LE(buff.readUInt32BE(i * 4), i * 4);
-  return reverseBuffer(buff);
-}
-
 function packInt32LE(num) {
-  let buff = Buffer.alloc(4);
+  const buff = Buffer.alloc(4);
   buff.writeInt32LE(num, 0);
   return buff;
 }
 
-function packInt32BE(num) {
-  let buff = Buffer.alloc(4);
-  buff.writeInt32BE(num, 0);
-  return buff;
-}
-
 function packUInt16LE(num) {
-  let buff = Buffer.alloc(2);
+  const buff = Buffer.alloc(2);
   buff.writeUInt16LE(num, 0);
   return buff;
 }
 
 function packUInt32LE(num) {
-  let buff = Buffer.alloc(4);
+  const buff = Buffer.alloc(4);
   buff.writeUInt32LE(num, 0);
   return buff;
 }
 
-function packUInt32BE(num) {
-  let buff = Buffer.alloc(4);
-  buff.writeUInt32BE(num, 0);
-  return buff;
+function isValidSatoshisAmount(amount) {
+  return Number.isSafeInteger(amount) && amount >= 0;
 }
 
 function packInt64LE(num){
-  let buff = Buffer.alloc(8);
+  if (!isValidSatoshisAmount(num)) throw new Error('Invalid transaction amount');
+  const buff = Buffer.alloc(8);
   buff.writeUInt32LE(num % Math.pow(2, 32), 0);
   buff.writeUInt32LE(Math.floor(num / Math.pow(2, 32)), 4);
   return buff;
@@ -59,35 +56,288 @@ function varIntBuffer(n) {
   if (n < 0xfd) {
     return Buffer.from([n]);
   } else if (n <= 0xffff) {
-    let buff = Buffer.alloc(3);
+    const buff = Buffer.alloc(3);
     buff[0] = 0xfd;
     buff.writeUInt16LE(n, 1);
     return buff;
   } else if (n <= 0xffffffff) {
-    let buff = Buffer.alloc(5);
+    const buff = Buffer.alloc(5);
     buff[0] = 0xfe;
     buff.writeUInt32LE(n, 1);
     return buff;
-  } else{
-    let buff = Buffer.alloc(9);
+  } 
+    const buff = Buffer.alloc(9);
     buff[0] = 0xff;
     packUInt16LE(n).copy(buff, 1);
     return buff;
+  
+}
+
+function readVarInt(buffer, offset) {
+  if (offset >= buffer.length) throw new Error('Unexpected end of varint');
+  const first = buffer[offset];
+  if (first < 0xfd) return { value: first, size: 1 };
+  if (first === 0xfd) {
+    if (offset + 3 > buffer.length) throw new Error('Unexpected end of varint');
+    return { value: buffer.readUInt16LE(offset + 1), size: 3 };
+  }
+  if (first === 0xfe) {
+    if (offset + 5 > buffer.length) throw new Error('Unexpected end of varint');
+    return { value: buffer.readUInt32LE(offset + 1), size: 5 };
+  }
+
+  if (offset + 9 > buffer.length) throw new Error('Unexpected end of varint');
+  const value = buffer.readBigUInt64LE(offset + 1);
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Varint exceeds safe integer range');
+  return { value: Number(value), size: 9 };
+}
+
+function readSlice(buffer, offset, size, context) {
+  if (offset + size > buffer.length) throw new Error(`Unexpected end of RTM transaction${  context ? `: ${  context}` : ''}`);
+  return {
+    value: buffer.slice(offset, offset + size),
+    offset: offset + size
+  };
+}
+
+function readTxVarInt(buffer, offset) {
+  const parsed = readVarInt(buffer, offset);
+  return {
+    value: parsed.value,
+    offset: offset + parsed.size
+  };
+}
+
+function readVarSlice(buffer, offset, context) {
+  const parsed = readTxVarInt(buffer, offset);
+  const slice = readSlice(buffer, parsed.offset, parsed.value, context);
+  return {
+    value: slice.value,
+    offset: slice.offset
+  };
+}
+
+function readWitnessVector(buffer, offset) {
+  const count = readTxVarInt(buffer, offset);
+  let nextOffset = count.offset;
+  const vector = [];
+  for (let i = 0; i < count.value; i++) {
+    const item = readVarSlice(buffer, nextOffset, 'witness item');
+    vector.push(item.value);
+    nextOffset = item.offset;
+  }
+  return {
+    value: vector,
+    offset: nextOffset
+  };
+}
+
+function hasWitnesses(tx) {
+  return tx.ins.some(function(input) {
+    return input.witness && input.witness.length > 0;
+  });
+}
+
+function isCoinbaseHash(hash) {
+  for (let i = 0; i < hash.length; i++) {
+    if (hash[i] !== 0) return false;
+  }
+  return true;
+}
+
+function createParsedTransaction(version, ins, outs, payload, rawWithWitness, rawNoWitness) {
+  return {
+    version,
+    ins,
+    outs,
+    payload,
+    _rawWithWitness: rawWithWitness,
+    _rawNoWitness: rawNoWitness,
+    hasWitnesses() {
+      return hasWitnesses(this);
+    },
+    isCoinbase() {
+      return this.ins.length === 1 && isCoinbaseHash(this.ins[0].hash);
+    },
+    byteLength(allowWitness) {
+      return this.__toBuffer(undefined, undefined, allowWitness).length;
+    },
+    __toBuffer(_buffer, _initialOffset, allowWitness) {
+      return allowWitness && this.hasWitnesses() ? this._rawWithWitness : this._rawNoWitness;
+    }
+  };
+}
+
+function isSupportedRtmTransactionVersion(version) {
+  const txVersion = version & 0xffff;
+  const txType = version >>> 16;
+  return txVersion >= 1 && txVersion <= 3 && (txVersion >= 3 || txType === 0);
+}
+
+function readTransaction(buffer, offsetArg, readPayload) {
+  let offset = offsetArg;
+  const start = offset;
+  const versionSlice = readSlice(buffer, offset, 4, 'version');
+  const version = versionSlice.value.readInt32LE(0);
+  const txVersion = version & 0xffff;
+  const txType = version >>> 16;
+  offset = versionSlice.offset;
+
+  if (!isSupportedRtmTransactionVersion(version)) throw new Error('Unsupported RTM transaction version');
+
+  let hasWitnessMarker = false;
+  if (offset + 2 <= buffer.length &&
+      buffer[offset] === ADVANCED_TRANSACTION_MARKER &&
+      buffer[offset + 1] === ADVANCED_TRANSACTION_FLAG) {
+    hasWitnessMarker = true;
+    offset += 2;
+  }
+
+  const inputCount = readTxVarInt(buffer, offset);
+  offset = inputCount.offset;
+  const ins = [];
+  for (let i = 0; i < inputCount.value; i++) {
+    const hash = readSlice(buffer, offset, 32, 'input hash');
+    const index = readSlice(buffer, hash.offset, 4, 'input index');
+    const script = readVarSlice(buffer, index.offset, 'input script');
+    const sequence = readSlice(buffer, script.offset, 4, 'input sequence');
+    ins.push({
+      hash: hash.value,
+      index: index.value.readUInt32LE(0),
+      script: script.value,
+      sequence: sequence.value.readUInt32LE(0),
+      witness: []
+    });
+    offset = sequence.offset;
+  }
+
+  const outputCount = readTxVarInt(buffer, offset);
+  offset = outputCount.offset;
+  const outs = [];
+  for (let i = 0; i < outputCount.value; i++) {
+    const value = readSlice(buffer, offset, 8, 'output value');
+    const script = readVarSlice(buffer, value.offset, 'output script');
+    outs.push({
+      valueBuffer: value.value,
+      script: script.value
+    });
+    offset = script.offset;
+  }
+
+  const witnessStart = offset;
+  if (hasWitnessMarker) {
+    for (let i = 0; i < inputCount.value; i++) {
+      const witness = readWitnessVector(buffer, offset);
+      ins[i].witness = witness.value;
+      offset = witness.offset;
+    }
+    if (!ins.some(function(input) { return input.witness.length > 0; })) {
+      throw new Error('Transaction has superfluous witness data');
+    }
+  }
+
+  const locktimeStart = offset;
+  offset = readSlice(buffer, offset, 4, 'locktime').offset;
+
+  let payload = null;
+  if (readPayload && txVersion === 3 && txType !== 0) {
+    const payloadSlice = readVarSlice(buffer, offset, 'extra payload');
+    payload = payloadSlice.value;
+    offset = payloadSlice.offset;
+  }
+
+  const rawWithWitness = buffer.slice(start, offset);
+  const rawNoWitness = hasWitnessMarker ?
+    Buffer.concat([
+      buffer.slice(start, start + 4),
+      buffer.slice(start + 6, witnessStart),
+      buffer.slice(locktimeStart, offset)
+    ]) :
+    rawWithWitness;
+
+  return {
+    transaction: createParsedTransaction(version, ins, outs, payload, rawWithWitness, rawNoWitness),
+    offset
+  };
+}
+
+function canReadTransactionAt(buffer, offset, readPayload) {
+  if (offset < 0 || offset + 4 > buffer.length) return false;
+  if (!isSupportedRtmTransactionVersion(buffer.readInt32LE(offset))) return false;
+  try {
+    const parsed = readTransaction(buffer, offset, readPayload);
+    return parsed.offset > offset && parsed.offset <= buffer.length;
+  } catch (_err) {
+    return false;
   }
 }
+
+function findRecoverableTransactionOffset(buffer, offset, readPayload) {
+  if (canReadTransactionAt(buffer, offset, readPayload)) return offset;
+  const end = Math.min(buffer.length - 4, offset + MAX_RECOVERABLE_TRANSACTION_TAIL_BYTES);
+  for (let nextOffset = offset + 1; nextOffset <= end; nextOffset++) {
+    if (canReadTransactionAt(buffer, nextOffset, readPayload)) return nextOffset;
+  }
+  return offset;
+}
+
+function extendTransactionRaw(transaction, tail) {
+  if (!tail || tail.length === 0) return transaction;
+  return createParsedTransaction(
+    transaction.version,
+    transaction.ins,
+    transaction.outs,
+    transaction.payload,
+    Buffer.concat([transaction._rawWithWitness, tail]),
+    Buffer.concat([transaction._rawNoWitness, tail])
+  );
+}
+
+function validateRtmTransaction(buffer) {
+  const parsed = readTransaction(buffer, 0, true);
+  if (parsed.offset !== buffer.length) {
+    throw new Error('Transaction has unexpected data');
+  }
+  return true;
+}
+
+function decodeRtmTransactionData(tx) {
+  if (!tx || typeof tx.data !== 'string' || tx.data.length % 2 !== 0) {
+    throw new Error('Invalid RTM transaction data');
+  }
+  if (tx.data.length / 2 > MAX_RTM_TRANSACTION_BYTES) {
+    throw new Error('RTM transaction data is too large');
+  }
+  if (!/^[0-9a-fA-F]*$/.test(tx.data)) {
+    throw new Error('Invalid RTM transaction data');
+  }
+  return Buffer.from(tx.data, 'hex');
+}
+
+function describeRtmTransaction(tx) {
+  if (!tx || typeof tx.data !== 'string') return 'invalid transaction data';
+  return `${tx.data.length / 2} byte transaction`;
+}
+
+module.exports.readTransaction = readTransaction;
+module.exports.findRecoverableTransactionOffset = findRecoverableTransactionOffset;
+module.exports.extendTransactionRaw = extendTransactionRaw;
 
 // "serialized CScript" formatting as defined here:
 // https://github.com/bitcoin/bips/blob/master/bip-0034.mediawiki#specification
 // Used to format height and date when putting into script signature:
 // https://en.bitcoin.it/wiki/Script
-function serializeNumber(n) {
+function serializeNumber(nArg) {
+  let n = nArg;
   // New version from TheSeven
   if (n >= 1 && n <= 16) return Buffer.from([0x50 + n]);
-  var l = 1;
-  var buff = Buffer.alloc(9);
+  let l = 1;
+  const buff = Buffer.alloc(9);
   while (n > 0x7f) {
-      buff.writeUInt8(n & 0xff, l++);
-      n >>= 8;
+      // Unsigned: & 0xff / >>= 8 coerce to signed 32-bit, so n >= 2^31 (e.g. a unix timestamp
+      // after 2038-01-19) wraps negative and writeUInt8 throws. % / Math.floor stay unsigned.
+      buff.writeUInt8(n % 256, l++);
+      n = Math.floor(n / 256);
   }
   buff.writeUInt8(l, 0);
   buff.writeUInt8(n, l++);
@@ -102,35 +352,15 @@ function serializeString(s) {
     return Buffer.concat([ Buffer.from([253]), packUInt16LE(s.length), Buffer.from(s) ]);
   } else if (s.length < 0x100000000) {
     return Buffer.concat([ Buffer.from([254]), packUInt32LE(s.length), Buffer.from(s) ]);
-  } else {
+  } 
     return Buffer.concat([ Buffer.from([255]), packUInt16LE(s.length), Buffer.from(s) ]);
-  }
-}
-
-// An exact copy of python's range feature. Written by Tadeck:
-// http://stackoverflow.com/a/8273091
-function range(start, stop, step) {
-  if (typeof stop === 'undefined') {
-    stop = start;
-    start = 0;
-  }
-  if (typeof step === 'undefined') {
-    step = 1;
-  }
-  if ((step > 0 && start >= stop) || (step < 0 && start <= stop)) {
-    return [];
-  }
-  let result = [];
-  for (let i = start; step > 0 ? i < stop : i > stop; i += step) {
-    result.push(i);
-  }
-  return result;
+  
 }
 
 function uint256BufferFromHash(hex) {
   let fromHex = Buffer.from(hex, 'hex');
-  if (fromHex.length != 32) {
-    let empty = Buffer.alloc(32);
+  if (fromHex.length !== 32) {
+    const empty = Buffer.alloc(32);
     empty.fill(0);
     fromHex.copy(empty);
     fromHex = empty;
@@ -138,32 +368,13 @@ function uint256BufferFromHash(hex) {
   return reverseBuffer(fromHex);
 }
 
-function getTransactionBuffers(txs) {
-  let txHashes = txs.map(function(tx) {
-    if (tx.txid !== undefined) {
-      return uint256BufferFromHash(tx.txid);
-    }
-    return uint256BufferFromHash(tx.hash);
-  });
-  return [null].concat(txHashes);
-}
-
-function addressToScript(addr) {
-  let decoded;
-  try {
-    decoded = base58.decode(addr);
-  } catch(err) {}
-  if (!decoded || decoded.length != 25) {
-    const decoded2 = Buffer.from(bech32.bech32.fromWords(bech32.bech32.decode(addr).words.slice(1)));
-    if (decoded2.length != 20) throw new Error('Invalid address ' + addr);
-    return Buffer.concat([Buffer.from([0x0, 0x14]), decoded2]);
+function createTransactionOutput(amount, payee, rewardToPool, reward, txOutputBuffers, payeeScriptArg) {
+  if (!isValidSatoshisAmount(amount) || amount > rewardToPool || amount > reward) {
+    throw new Error('Invalid payout amount');
   }
-  const pubkey = decoded.slice(1, -4);
-  return Buffer.concat([Buffer.from([0x76, 0xa9, 0x14]), pubkey, Buffer.from([0x88, 0xac])]);
-}
 
-function createTransactionOutput(amount, payee, rewardToPool, reward, txOutputBuffers, payeeScript) {
   const payeeReward = amount;
+  let payeeScript = payeeScriptArg;
   if (!payeeScript) payeeScript = addressToScript(payee);
   txOutputBuffers.push(Buffer.concat([
     packInt64LE(payeeReward),
@@ -173,12 +384,26 @@ function createTransactionOutput(amount, payee, rewardToPool, reward, txOutputBu
   return { reward: reward - amount, rewardToPool: rewardToPool - amount };
 }
 
-function generateTransactionOutputs(rpcData, poolAddress) {
-  let reward       = rpcData.coinbasevalue + (rpcData.coinbasedevreward ? rpcData.coinbasedevreward.value : 0);
-  let rewardToPool = reward;
-  let txOutputBuffers = [];
 
-  if (rpcData.coinbasedevreward) {
+function validateCoinbaseDevReward(coinbaseDevReward, rewardToPool) {
+  if (!coinbaseDevReward || typeof coinbaseDevReward !== 'object') return false;
+  if (!isValidSatoshisAmount(coinbaseDevReward.value) || coinbaseDevReward.value > rewardToPool) return false;
+  if (typeof coinbaseDevReward.scriptpubkey !== 'string' || !/^(?:[0-9a-fA-F]{2})+$/.test(coinbaseDevReward.scriptpubkey)) return false;
+  return true;
+}
+
+function hasValidCoinbaseDevReward(rpcData) {
+  if (rpcData.coinbasedevreward === undefined || rpcData.coinbasedevreward === null) return false;
+  if (!validateCoinbaseDevReward(rpcData.coinbasedevreward, rpcData.coinbasevalue)) throw new Error('Invalid coinbase dev reward');
+  return true;
+}
+
+function generateTransactionOutputs(rpcData, poolAddress, hasDevReward) {
+  let reward       = rpcData.coinbasevalue + (hasDevReward ? rpcData.coinbasedevreward.value : 0);
+  let rewardToPool = reward;
+  const txOutputBuffers = [];
+
+  if (hasDevReward) {
     const rewards = createTransactionOutput(rpcData.coinbasedevreward.value, null, rewardToPool, reward, txOutputBuffers, Buffer.from(rpcData.coinbasedevreward.scriptpubkey, 'hex'));
     reward        = rewards.reward;
     rewardToPool  = rewards.rewardToPool;
@@ -190,7 +415,7 @@ function generateTransactionOutputs(rpcData, poolAddress) {
       reward        = rewards.reward;
       rewardToPool  = rewards.rewardToPool;
     } else if (Array.isArray(rpcData.smartnode)) {
-      for (let i in rpcData.smartnode) {
+      for (const i in rpcData.smartnode) {
         const rewards = createTransactionOutput(rpcData.smartnode[i].amount, rpcData.smartnode[i].payee, rewardToPool, reward, txOutputBuffers);
 	reward        = rewards.reward;
         rewardToPool  = rewards.rewardToPool;
@@ -199,7 +424,7 @@ function generateTransactionOutputs(rpcData, poolAddress) {
   }
 
   if (rpcData.superblock) {
-    for (let i in rpcData.superblock) {
+    for (const i in rpcData.superblock) {
       const rewards = createTransactionOutput(rpcData.superblock[i].amount, rpcData.superblock[i].payee, rewardToPool, reward, txOutputBuffers);
       reward        = rewards.reward;
       rewardToPool  = rewards.rewardToPool;
@@ -213,7 +438,7 @@ function generateTransactionOutputs(rpcData, poolAddress) {
     rewardToPool  = rewards.rewardToPool;
   }
 
-  createTransactionOutput(rewardToPool, null, rewardToPool, reward, txOutputBuffers, Buffer.from(addressToScript(poolAddress), "hex"));
+  createTransactionOutput(rewardToPool, null, rewardToPool, reward, txOutputBuffers, addressToScript(poolAddress));
 
   if (rpcData.default_witness_commitment) {
     createTransactionOutput(0, null, rewardToPool, reward, txOutputBuffers, Buffer.from(rpcData.default_witness_commitment, 'hex'));
@@ -227,14 +452,16 @@ function generateTransactionOutputs(rpcData, poolAddress) {
   return Buffer.concat([ varIntBuffer(rpcData.default_witness_commitment ? txOutputBuffers.length - 1 : txOutputBuffers.length), Buffer.concat(txOutputBuffers)]);
 }
 
-module.exports.RtmBlockTemplate = function(rpcData, poolAddress, merkle) {
+module.exports.RtmBlockTemplate = function(rpcData, poolAddress) {
   const extraNoncePlaceholderLength = 17;
-  const coinbaseVersion = rpcData.coinbasedevreward ? Buffer.concat([packUInt16LE(1), packUInt16LE(0)]) : Buffer.concat([packUInt16LE(3), packUInt16LE(5)]);
+  const hasDevReward = hasValidCoinbaseDevReward(rpcData);
+  const coinbaseVersion = hasDevReward ? Buffer.concat([packUInt16LE(1), packUInt16LE(0)]) : Buffer.concat([packUInt16LE(3), packUInt16LE(5)]);
 
+  if (!rpcData.coinbaseaux || typeof rpcData.coinbaseaux !== 'object') throw new Error('Invalid RTM coinbaseaux');
   const scriptSigPart1 = Buffer.concat([
     serializeNumber(rpcData.height),
     Buffer.from(rpcData.coinbaseaux.flags ? rpcData.coinbaseaux.flags : "", 'hex'),
-    serializeNumber(Date.now() / 1000 | 0),
+    serializeNumber(Math.floor(Date.now() / 1000)),
     Buffer.from([extraNoncePlaceholderLength])
   ]);
 
@@ -258,70 +485,62 @@ module.exports.RtmBlockTemplate = function(rpcData, poolAddress, merkle) {
     packUInt32LE(0), // txInSequence
     // end transaction input
     // transaction output
-    generateTransactionOutputs(rpcData, poolAddress, is_witness),
+    generateTransactionOutputs(rpcData, poolAddress, hasDevReward),
     // end transaction ouput
     packUInt32LE(0) // txLockTime
   ]);
 
-  if (rpcData.coinbase_payload) {
-     blob2 = Buffer.concat([
-       blob2,
-       varIntBuffer(rpcData.coinbase_payload.length / 2),
-       Buffer.from(rpcData.coinbase_payload, 'hex')
-     ]);
+  const coinbaseTxType = coinbaseVersion.readUInt16LE(2);
+  if (rpcData.coinbase_payload || coinbaseTxType !== 0) {
+    const coinbasePayload = rpcData.coinbase_payload ? Buffer.from(rpcData.coinbase_payload, 'hex') : Buffer.alloc(0);
+    blob2 = Buffer.concat([
+      blob2,
+      varIntBuffer(coinbasePayload.length),
+      coinbasePayload
+    ]);
   }
 
-  const prev_hash = reverseBuffer(Buffer.from(rpcData.previousblockhash, 'hex')).toString('hex');
+  const prevHashBuf = Buffer.from(rpcData.previousblockhash || '', 'hex');
+  if (prevHashBuf.length !== 32) throw new Error('Invalid RTM previousblockhash');
+  const prev_hash = reverseBuffer(prevHashBuf).toString('hex');
+  if (!Number.isInteger(rpcData.version) || rpcData.version < -0x80000000 || rpcData.version > 0x7fffffff) throw new Error('Invalid RTM version');
   const version = packInt32LE(rpcData.version).toString('hex');
   const curtime = packUInt32LE(rpcData.curtime).toString('hex');
-  let bits = Buffer.from(rpcData.bits, 'hex');
+  const bits = Buffer.from(rpcData.bits, 'hex');
+  if (bits.length !== 4) throw new Error('Invalid RTM bits');
   bits.writeUInt32LE(bits.readUInt32BE());
-  let txs = [];
-  let btc_txs = [];
-  // skip version 1 transaction because they contain some OP_RETURN(0x6A) opcode in the beginning of
-  // tx input scripts instead of size of script part so not sure how to parse them
-  // just drop them for now
-  // example: https://explorer.raptoreum.com/tx/1461d70fa8362b0896e2e9be6312521f2684f22c9b0f9152695f33f67d9f9d3f
+  if (!Array.isArray(rpcData.transactions)) throw new Error('Invalid RTM transactions');
+  if (rpcData.transactions.length > MAX_RTM_TEMPLATE_TRANSACTIONS) throw new Error('Too many RTM transactions');
+
+  const txs = [];
+  let txBytes = 0;
+  // Include EVERY daemon-selected transaction. The block merkle root must cover exactly the daemon's
+  // tx set, so silently dropping a tx yields a self-consistent but wrong-merkle blob whose found
+  // block the daemon rejects -> lost block. readTransaction parses RTM v1/v2/v3 txs correctly
+  // (verified against live v1 txs: full parse + matching txid); the old blanket v1-skip came from
+  // misreading a 0x6a (=106) scriptSig-length byte as OP_RETURN. If a tx genuinely cannot be parsed,
+  // fail closed (throw) so the template is simply not built, rather than mining a doomed block.
   rpcData.transactions.forEach(function(tx) {
-    if (tx.version != 1) {
-      try {
-        btc_txs.push(bitcoin.Transaction.fromBuffer(Buffer.from(tx.data, 'hex'), false, false));
-      } catch(err) {
-        console.error("Skip RTM tx due to parse error: " + tx.data);
-        return; // skip transaction if it is not parsed OK (varint coding seems to be different for RTM)
-      }
-      txs.push(tx);
-    } else {
-      console.error("Skip RTM v1 tx: " + tx.data);
+    let txBuffer;
+    try {
+      txBuffer = decodeRtmTransactionData(tx);
+      validateRtmTransaction(txBuffer);
+    } catch (err) {
+      throw new Error(`Unparseable RTM transaction (${describeRtmTransaction(tx)}): ${err.message}`);
     }
+    txBytes += txBuffer.length;
+    if (txBytes > MAX_RTM_TEMPLATE_TRANSACTION_BYTES) throw new Error('RTM transaction data is too large');
+    txs.push(txBuffer);
   });
-
-  sha256 = function(buffer){
-    var hash1 = crypto.createHash('sha256');
-    hash1.update(buffer);
-    return hash1.digest();
-  };
-
-  sha256d = function(buffer){
-    return sha256(sha256(buffer));
-  };
   const txn = varIntBuffer(txs.length + 1);
 
-  // merkleTree  = merkleRoot(rpcData.transactions,merkleJoin)
-  // merkleBranch = getMerkleHashes(merkleTree);
   return {
-    difficulty:         parseFloat((diff1 / bignum(rpcData.target, 16).toNumber()).toFixed(9)),
+    difficulty:         difficultyToFloat(diff1, rpcData.target, 16, 'RTM target'),
     height:             rpcData.height,
-    prev_hash:          prev_hash,
+    prev_hash,
     blocktemplate_blob: version + prev_hash + Buffer.alloc(32, 0).toString('hex') + curtime + bits.toString('hex') + Buffer.alloc(4, 0).toString('hex') +
                         txn.toString('hex') + blob1.toString('hex') + Buffer.alloc(extraNoncePlaceholderLength, 0xCC).toString('hex') + blob2.toString('hex')  +
-                        Buffer.concat(txs.map(function(tx) { return Buffer.from(tx.data, 'hex'); })).toString('hex'),
-    reserved_offset:    80 + txn.length + blob1.length,
-    transactions: [blob1,blob2],
-    version: packInt32BE(rpcData.version).toString('hex'),
-    bits: rpcData.bits,
-    curtime: packUInt32BE(rpcData.curtime).toString('hex'),
-    btc_transactions: btc_txs,
-    rpcData:rpcData
+                        Buffer.concat(txs).toString('hex'),
+    reserved_offset:    80 + txn.length + blob1.length
   }
 }

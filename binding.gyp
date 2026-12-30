@@ -1,11 +1,10 @@
 {
     "targets": [
         {
-            "target_name": "cryptoforknote",
+            "target_name": "blocktemplate",
             "sources": [
                 "src/main.cc",
                 "src/cryptonote_basic/cryptonote_format_utils.cpp",
-                "src/offshore/pricing_record.cpp",
                 "src/zephyr_oracle/pricing_record.cpp",
                 "src/salvium_oracle/pricing_record.cpp",
                 "src/crypto/tree-hash.c",
@@ -20,11 +19,9 @@
                 "src",
                 "src/contrib/epee/include",
                 "/usr/local/opt/boost/include",
-                "<!(node -e \"require('nan')\")",
             ],
             "link_settings": {
                 "libraries": [
-                    "-lboost_system",
                     "-lboost_date_time",
                 ]
             },
@@ -32,7 +29,7 @@
                 "-fno-exceptions -std=gnu11 -march=native -fPIC -DNDEBUG -Ofast -funroll-loops -fvariable-expansion-in-unroller -ftree-loop-if-convert-stores -fmerge-all-constants -fbranch-target-load-optimize2"
             ],
             "cflags_cc": [
-                "-fexceptions -frtti -std=c++17 -march=native -fPIC -DNDEBUG -Ofast -s -funroll-loops -fvariable-expansion-in-unroller -ftree-loop-if-convert-stores -fmerge-all-constants -fbranch-target-load-optimize2"
+                "-fexceptions -frtti -std=gnu++20 -march=native -fPIC -DNDEBUG -Ofast -s -funroll-loops -fvariable-expansion-in-unroller -ftree-loop-if-convert-stores -fmerge-all-constants -fbranch-target-load-optimize2"
             ],
             "xcode_settings": {
                 "OTHER_CFLAGS": [ "-fexceptions -frtti" ]

@@ -1,31 +1,67 @@
 {
-  "name": "cryptoforknote-util",
-  "version": "15.6.1",
+  "name": "node-blocktemplate",
+  "version": "15.8.24",
+  "description": "Native Node.js addon for multichain block templates and block blobs used by pool backends",
+  "main": "index.js",
+  "gypfile": true,
+  "files": [
+    "bigint.js",
+    "bitcoin_utils.js",
+    "binding.gyp",
+    "index.js",
+    "rtm.js",
+    "src"
+  ],
+  "scripts": {
+    "lint": "eslint .",
+    "pretest": "npm run lint && node tests/ensure-build.js",
+    "test": "node --test --test-reporter=spec tests/test.js tests/zecnero.js"
+  },
+  "engines": {
+    "node": ">=22.9.0",
+    "npm": ">=11.10.0"
+  },
   "author": {
     "name": "LucasJones",
     "email": "lucasjonesdev@hotmail.co.uk"
   },
+  "license": "BSD-3-Clause AND MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/haven-protocol-org/node-cryptoforknote-util.git"
+    "url": "https://github.com/MoneroOcean/node-blocktemplate.git"
   },
+  "bugs": {
+    "url": "https://github.com/MoneroOcean/node-blocktemplate/issues"
+  },
+  "homepage": "https://github.com/MoneroOcean/node-blocktemplate#readme",
+  "os": [
+    "darwin",
+    "linux"
+  ],
   "dependencies": {
-    "base58-native": "*",
-    "bech32": "*",
-    "bignum": "^0.13.1",
-    "bindings": "*",
-    "bitcoinjs-lib": "git+https://github.com/MoneroOcean/bitcoinjs-lib.git",
-    "merkle-lib": "^2.0.10",
-    "nan": "^2.20.0",
-    "promise": "*",
-    "sha3": "*",
-    "varuint-bitcoin": "^1.0.4"
+    "bech32": "2.0.0",
+    "bindings": "1.5.0",
+    "merkle-lib": "2.0.10",
+    "sha3": "2.1.4",
+    "varuint-bitcoin": "1.1.2"
   },
   "keywords": [
-    "cryptonight",
+    "blocktemplate",
+    "block-blob",
     "cryptonote",
-    "forknote",
-    "bytecoin",
-    "monero"
-  ]
+    "dero",
+    "erg",
+    "mining-pool",
+    "monero",
+    "native-addon",
+    "node-gyp",
+    "raven",
+    "rtm",
+    "salvium",
+    "zephyr"
+  ],
+  "devDependencies": {
+    "eslint": "^9.39.4",
+    "globals": "^17.6.0"
+  }
 }
